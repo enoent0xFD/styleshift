@@ -1,0 +1,11 @@
+# Mise configuration - manages tool versions
+# Install tools: mise install
+# Docs: https://mise.jdx.dev
+
+[tools]
+python = "3.12"
+"pipx:aws-sam-cli" = "latest"
+
+[env]
+# Ensure SAM uses the correct Python
+SAM_CLI_TELEMETRY = "0"

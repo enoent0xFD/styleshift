@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  StyleShift - Virtual try-on API powered by AI
+
+# =============================================================================
+# Parameters - Configurable values for different environments
+# =============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment
+
+  OpenRouterApiKey:
+    Type: String
+    NoEcho: true  # Masks the value in CloudFormation console
+    Description: OpenRouter API key for AI generation
+
+# =============================================================================
+# Global Settings - Applied to all functions
+# =============================================================================
+Globals:
+  Function:
+    Timeout: 300  # 5 minutes - AI generation can take a while
+    MemorySize: 1024
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        LOG_LEVEL: !If [IsProd, INFO, DEBUG]
+
+# =============================================================================
+# Conditions
+# =============================================================================
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+# =============================================================================
+# Resources
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # Lambda Function
+  # ---------------------------------------------------------------------------
+  StyleShiftFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub styleshift-api-${Environment}
+      Description: Virtual try-on API handler
+      CodeUri: .
+      Handler: src.entrypoints.api.handler  # Mangum handler
+
+      Environment:
+        Variables:
+          S3_BUCKET_NAME: !Ref ImagesBucket
+          DYNAMODB_TABLE_NAME: !Ref JobsTable
+          OPENROUTER_API_KEY: !Ref OpenRouterApiKey
+
+      # API Gateway trigger
+      Events:
+        # Root path handler
+        RootPath:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /
+            Method: ANY
+        # Catch-all for sub-paths
+        ProxyPath:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: ANY
+
+      # IAM Policies - what the Lambda can access
+      Policies:
+        # DynamoDB: Full CRUD on the jobs table
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
+
+        # S3: Read/write to the images bucket
+        - S3CrudPolicy:
+            BucketName: !Ref ImagesBucket
+
+  # ---------------------------------------------------------------------------
+  # HTTP API (API Gateway v2 - faster and cheaper than REST API)
+  # ---------------------------------------------------------------------------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"  # Restrict this in production!
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB Table - Single-table design for job tracking
+  # ---------------------------------------------------------------------------
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub styleshift-jobs-${Environment}
+      BillingMode: PAY_PER_REQUEST  # On-demand pricing, scales automatically
+
+      # Key schema matches your DynamoDBRepositoryAdapter
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+
+      KeySchema:
+        - AttributeName: PK  # JOB#{request_id}
+          KeyType: HASH
+        - AttributeName: SK  # RESULT
+          KeyType: RANGE
+
+      # Auto-delete old jobs after 30 days (cost optimization)
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+      # Keep backups for prod
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProd, true, false]
+
+  # ---------------------------------------------------------------------------
+  # S3 Bucket - Image storage
+  # ---------------------------------------------------------------------------
+  ImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub styleshift-images-${Environment}-${AWS::AccountId}
+
+      # Block all public access by default
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+      # CORS for direct browser uploads (if needed later)
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+            AllowedOrigins:
+              - "*"  # Restrict in production!
+            MaxAge: 3600
+
+      # Lifecycle rules - clean up old files
+      LifecycleConfiguration:
+        Rules:
+          # Delete uploaded inputs after 7 days
+          - Id: CleanupUploads
+            Status: Enabled
+            Prefix: uploads/
+            ExpirationInDays: 7
+
+          # Keep results longer (30 days)
+          - Id: CleanupResults
+            Status: Enabled
+            Prefix: results/
+            ExpirationInDays: 30
+
+  # ---------------------------------------------------------------------------
+  # S3 Bucket Policy - Allow Lambda to generate presigned URLs
+  # ---------------------------------------------------------------------------
+  ImagesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ImagesBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Allow the Lambda function to access the bucket
+          - Sid: AllowLambdaAccess
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt StyleShiftFunctionRole.Arn
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub ${ImagesBucket.Arn}/*
+
+# =============================================================================
+# Outputs - Values to use after deployment
+# =============================================================================
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+
+  FunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt StyleShiftFunction.Arn
+
+  TableName:
+    Description: DynamoDB table name
+    Value: !Ref JobsTable
+
+  BucketName:
+    Description: S3 bucket name
+    Value: !Ref ImagesBucket
